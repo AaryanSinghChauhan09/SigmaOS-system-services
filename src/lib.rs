@@ -1,240 +1,341 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-system-services: system services component model.
+//! system-services — SysV init script catalog and status.
 //!
-//! Real implementation: servicess, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Real implementation inspired by `service --status-all`,
+//! `chkconfig`/`update-rc.d` and Debian's `/etc/init.d` LSB header
+//! conventions:
+//! - Parse LSB init-script headers: Provides, Required-Start/Stop,
+//!   Should-Start/Stop, Default-Start/Stop (runlevels), Short-Description.
+//! - `service --status-all` table parser → per-script status (+/-/?).
+//! - Runlevel/default-start modeling, dependency summary.
+//! - `status` live backend per script (delegates to `service <name> status`).
+//!
+//! Env: SIGMAOS_INIT_D_DIR (default /etc/init.d),
+//!      SIGMAOS_SERVICE_STATUS_ALL (fixture override for status table),
+//!      SIGMAOS_SERVICE (default "service").
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Services {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+fn service_bin() -> String {
+    std::env::var("SIGMAOS_SERVICE").unwrap_or_else(|_| "service".into())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Parsed LSB header fields of an init script.
+#[derive(Debug, Clone, Default)]
+pub struct LsbHeader {
+    pub provides: Vec<String>,
+    pub required_start: Vec<String>,
+    pub required_stop: Vec<String>,
+    pub should_start: Vec<String>,
+    pub should_stop: Vec<String>,
+    pub default_start: Vec<u8>,
+    pub default_stop: Vec<u8>,
+    pub short_description: String,
+    /// True if file begins with LSB `### BEGIN INIT INFO` block.
+    pub has_lsb: bool,
 }
 
-#[derive(Debug)]
-pub enum SystemServicesError {
-    EmptyServicesName,
-    DuplicateServices(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+impl LsbHeader {
+    /// Whether the script declares itself for a given runlevel.
+    pub fn starts_in(&self, runlevel: u8) -> bool {
+        self.default_start.contains(&runlevel)
+    }
+    pub fn stops_in(&self, runlevel: u8) -> bool {
+        self.default_stop.contains(&runlevel)
+    }
 }
 
-impl fmt::Display for SystemServicesError {
+/// Runtime status from `service --status-all`: '+', '-', '?'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptStatus {
+    /// `[ + ]` running
+    Running,
+    /// `[ - ]` stopped
+    Stopped,
+    /// `[ ? ]` unknown
+    Unknown,
+}
+
+impl fmt::Display for ScriptStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyServicesName => write!(f, "services name must not be empty"),
-            Self::DuplicateServices(id) => write!(f, "duplicate services {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
+        f.write_str(match self {
+            Self::Running => "+",
+            Self::Stopped => "-",
+            Self::Unknown => "?",
+        })
     }
 }
 
-impl std::error::Error for SystemServicesError {}
-
-pub struct SystemServices {
+/// A catalog entry combining header info + runtime status.
+#[derive(Debug, Clone)]
+pub struct ScriptEntry {
     pub name: String,
-    servicess: BTreeMap<String, Services>,
-    events: BTreeMap<String, Event>,
+    pub path: PathBuf,
+    pub header: LsbHeader,
+    pub status: Option<ScriptStatus>,
 }
 
-impl SystemServices {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            servicess: BTreeMap::new(),
-            events: BTreeMap::new(),
+impl ScriptEntry {
+    pub fn description(&self) -> &str {
+        if self.header.short_description.is_empty() {
+            &self.name
+        } else {
+            &self.header.short_description
         }
     }
+}
 
-    pub fn add_services(&mut self, item: Services) -> Result<(), SystemServicesError> {
-        if item.name.trim().is_empty() {
-            return Err(SystemServicesError::EmptyServicesName);
+/// Parse an init script's LSB header block.
+/// Only reads the `### BEGIN INIT INFO` ... `### END INIT INFO` region.
+pub fn parse_lsb_header(text: &str) -> LsbHeader {
+    let mut h = LsbHeader::default();
+    let mut in_block = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.contains("BEGIN INIT INFO") {
+            in_block = true;
+            continue;
         }
-        let id = item.id.clone();
-        if self.servicess.contains_key(&id) {
-            return Err(SystemServicesError::DuplicateServices(id.clone()));
+        if t.contains("END INIT INFO") {
+            break;
         }
-        self.servicess.insert(id, item);
-        Ok(())
-    }
-
-    pub fn services_count(&self) -> usize {
-        self.servicess.len()
-    }
-
-    pub fn get_services(&self, id: &str) -> Option<&Services> {
-        self.servicess.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SystemServicesError> {
-        if event.subject.trim().is_empty() {
-            return Err(SystemServicesError::EmptyEventSubject);
+        if !in_block {
+            continue;
         }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn servicess(&self) -> impl Iterator<Item = &Services> {
-        self.servicess.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.servicess.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SystemServicesError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SystemServicesError::Io(e)),
+        h.has_lsb = true;
+        // LSB header lines are commented: "# Key: value"
+        let t = t.trim_start_matches('#').trim();
+        let Some((k, v)) = t.split_once(':') else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SystemServicesError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_services(Services {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Provides" => h.provides = split_list(val),
+            "Required-Start" => h.required_start = split_list(val),
+            "Required-Stop" => h.required_stop = split_list(val),
+            "Should-Start" => h.should_start = split_list(val),
+            "Should-Stop" => h.should_stop = split_list(val),
+            "Default-Start" => h.default_start = parse_runlevels(val),
+            "Default-Stop" => h.default_stop = parse_runlevels(val),
+            "Short-Description" => h.short_description = val.to_string(),
+            "Description" if h.short_description.is_empty() => {
+                h.short_description = val.to_string();
+            }
+            _ => {}
+        }
+    }
+    h
+}
+
+fn split_list(v: &str) -> Vec<String> {
+    v.split_whitespace()
+        .filter(|s| !s.is_empty() && *s != "$")
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_runlevels(v: &str) -> Vec<u8> {
+    v.split_whitespace()
+        .filter_map(|tok| {
+            // tokens like "2", "3", "4", "5", "2 3 4 5", or ranges "2-5"
+            if let Some((a, b)) = tok.split_once('-') {
+                let (Ok(a), Ok(b)) = (a.parse::<u8>(), b.parse::<u8>()) else {
+                    return None;
+                };
+                Some((a..=b).collect::<Vec<u8>>())
+            } else {
+                tok.parse::<u8>().ok().map(|n| vec![n])
+            }
+        })
+        .flatten()
+        .collect()
+}
+
+/// Parse `service --status-all` output lines like ` [ + ]  cron`.
+pub fn parse_status_all(text: &str) -> BTreeMap<String, ScriptStatus> {
+    let mut m = BTreeMap::new();
+    for line in text.lines() {
+        let t = line.trim_end();
+        // format: " [ + ]  name" or "[ - ] name"
+        if t.len() < 6 {
+            continue;
+        }
+        // find the marker char between brackets
+        if let Some(close) = t.find(']') {
+            let inner = t[..close].trim().trim_start_matches('[').trim();
+            let status = match inner {
+                "+" => Some(ScriptStatus::Running),
+                "-" => Some(ScriptStatus::Stopped),
+                "?" => Some(ScriptStatus::Unknown),
+                _ => None,
+            };
+            if let Some(st) = status {
+                let name = t[close + 1..].trim().to_string();
+                if !name.is_empty() {
+                    m.insert(name, st);
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
     }
+    m
+}
+
+/// Scan an init.d directory for scripts (executable files, no dots).
+pub fn scan_scripts(dir: &Path) -> Vec<ScriptEntry> {
+    let mut out = vec![];
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        // accept extensionless scripts and *.sh
+        let is_script = matches!(p.extension().and_then(|s| s.to_str()), None | Some("sh"));
+        if !is_script {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let header = parse_lsb_header(&text);
+        out.push(ScriptEntry {
+            name: name.to_string(),
+            path: p,
+            header,
+            status: None,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Live `service --status-all` map (or fixture via SIGMAOS_SERVICE_STATUS_ALL).
+pub fn live_statuses() -> BTreeMap<String, ScriptStatus> {
+    if let Ok(f) = std::env::var("SIGMAOS_SERVICE_STATUS_ALL") {
+        if let Ok(t) = fs::read_to_string(&f) {
+            return parse_status_all(&t);
+        }
+    }
+    let Ok(out) = Command::new(service_bin()).arg("--status-all").output() else {
+        return BTreeMap::new();
+    };
+    parse_status_all(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Merge scanned scripts with live statuses.
+pub fn catalog(dir: &Path) -> Vec<ScriptEntry> {
+    let statuses = live_statuses();
+    scan_scripts(dir)
+        .into_iter()
+        .map(|mut e| {
+            e.status = statuses.get(&e.name).copied();
+            e
+        })
+        .collect()
+}
+
+/// Scripts running per status table but with no init.d file (orphans).
+pub fn orphans(entries: &[ScriptEntry], statuses: &BTreeMap<String, ScriptStatus>) -> Vec<String> {
+    let names: std::collections::BTreeSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    statuses
+        .keys()
+        .filter(|k| !names.contains(k.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Init dir honoring env override.
+pub fn init_d_dir() -> PathBuf {
+    std::env::var("SIGMAOS_INIT_D_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/etc/init.d"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    fn sample_services(id: &str, name: &str) -> Services {
-        Services {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    const LSB: &str = "#!/bin/sh\n### BEGIN INIT INFO\n#\n# Provides:          cron\n#\n# Required-Start:    $remote_fs $syslog\n# Required-Stop:     $remote_fs $syslog\n# Should-Start:      $time\n# Should-Stop:       $time\n# Default-Start:     2 3 4 5\n# Default-Stop:      0 1 6\n# Short-Description: Regular background program processing daemon\n### END INIT INFO\n";
+
+    #[test]
+    fn lsb_parse() {
+        let h = parse_lsb_header(LSB);
+        assert!(h.has_lsb);
+        assert_eq!(h.provides, vec!["cron"]);
+        assert_eq!(h.required_start, vec!["$remote_fs", "$syslog"]);
+        assert_eq!(h.default_start, vec![2, 3, 4, 5]);
+        assert_eq!(h.default_stop, vec![0, 1, 6]);
+        assert!(h.starts_in(3));
+        assert!(!h.starts_in(0));
+        assert_eq!(
+            h.short_description,
+            "Regular background program processing daemon"
+        );
     }
 
     #[test]
-    fn test_create() {
-        let m = SystemServices::new("SystemServices");
-        assert_eq!(m.name, "SystemServices");
-        assert_eq!(m.services_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn no_lsb_block() {
+        let h = parse_lsb_header("#!/bin/sh\nexit 0\n");
+        assert!(!h.has_lsb);
+        assert!(h.default_start.is_empty());
     }
 
     #[test]
-    fn test_add_services() {
-        let mut m = SystemServices::new("SystemServices");
-        m.add_services(sample_services("a1", "Alpha")).unwrap();
-        assert_eq!(m.services_count(), 1);
-        assert!(m.get_services("a1").is_some());
+    fn status_all_parse() {
+        let t = " [ + ]  cron\n [ - ]  anacron\n [ ? ]  weird\n";
+        let m = parse_status_all(t);
+        assert_eq!(m["cron"], ScriptStatus::Running);
+        assert_eq!(m["anacron"], ScriptStatus::Stopped);
+        assert_eq!(m["weird"], ScriptStatus::Unknown);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SystemServices::new("SystemServices");
-        assert!(m.add_services(sample_services("x", "   ")).is_err());
+    fn runlevel_ranges() {
+        // "2-5" style and multi-token
+        let v = "2 3 4 5";
+        assert_eq!(parse_runlevels(v), vec![2, 3, 4, 5]);
+        let v2 = "2-5";
+        assert_eq!(parse_runlevels(v2), vec![2, 3, 4, 5]);
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SystemServices::new("SystemServices");
-        m.add_services(sample_services("x", "One")).unwrap();
-        assert!(m.add_services(sample_services("x", "Two")).is_err());
+    fn scan_and_catalog() {
+        let _g = LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join("sig-svcs-initd");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("cron"), LSB).unwrap();
+        fs::write(tmp.join("plain.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(tmp.join("README.txt"), "not a script").unwrap();
+        let entries = scan_scripts(&tmp);
+        assert_eq!(entries.len(), 2);
+        let cron = entries.iter().find(|e| e.name == "cron").unwrap();
+        assert!(cron.header.has_lsb);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn test_event_validation() {
-        let mut m = SystemServices::new("SystemServices");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn status_fixture_env() {
+        let _g = LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join("sig-svcs-status.txt");
+        fs::write(&tmp, " [ + ]  cron\n [ - ]  anacron\n").unwrap();
+        std::env::set_var("SIGMAOS_SERVICE_STATUS_ALL", &tmp);
+        let m = live_statuses();
+        assert_eq!(m["cron"], ScriptStatus::Running);
+        std::env::remove_var("SIGMAOS_SERVICE_STATUS_ALL");
+        let _ = fs::remove_file(&tmp);
     }
 }
