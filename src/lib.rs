@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn scan_and_catalog() {
-        let _g = LOCK.lock().unwrap();
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join("sig-svcs-initd");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn status_fixture_env() {
-        let _g = LOCK.lock().unwrap();
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join("sig-svcs-status.txt");
         fs::write(&tmp, " [ + ]  cron\n [ - ]  anacron\n").unwrap();
         std::env::set_var("SIGMAOS_SERVICE_STATUS_ALL", &tmp);
