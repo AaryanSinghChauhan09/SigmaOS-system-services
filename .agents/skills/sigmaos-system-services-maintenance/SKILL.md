@@ -1,6 +1,6 @@
 ---
 name: sigmaos-system-services-maintenance
-description: Maintain SigmaOS-system-services (system): System services component for SigmaOS
+description: "Maintain SigmaOS-system-services (system): System services component for SigmaOS"
 ---
 
 # SigmaOS-system-services Maintenance & Parity Skill
