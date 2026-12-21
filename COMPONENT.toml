@@ -3,7 +3,7 @@ name = "SigmaOS-system-services"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "System services component for SigmaOS"
+description = "system-services — SysV init script catalog and status"
 upstream = []
 
 [contract]
