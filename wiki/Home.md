@@ -4,7 +4,7 @@ System services component for SigmaOS
 
 ## Overview
 
-`SigmaOS-system-services` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-system-services` — system-services — SysV init script catalog and status. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
