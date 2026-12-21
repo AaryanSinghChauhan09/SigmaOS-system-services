@@ -7,7 +7,7 @@ description = "system-services — SysV init script catalog and status"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-system-services"]
 depends_on = ["SigmaOS-system"]
 
 [maturity]
