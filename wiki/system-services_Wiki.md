@@ -1,6 +1,6 @@
 # SigmaOS-system-services Component Wiki
 
-System services component for SigmaOS
+system-services — SysV init script catalog and status
 
 ## Component contract
 
