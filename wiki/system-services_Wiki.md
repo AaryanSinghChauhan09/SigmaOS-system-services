@@ -4,7 +4,7 @@ system-services — SysV init script catalog and status
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-system-services`
 - **Depends on:** SigmaOS-system
 - **Maturity:** Implemented
 - **Language:** rust
