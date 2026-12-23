@@ -3,7 +3,7 @@ name = "SigmaOS-system-services"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "system-services — SysV init script catalog and status"
+description = "SysV init script catalog and status"
 license = "GPL-3.0-or-later"
 upstream = []
 

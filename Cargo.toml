@@ -3,7 +3,7 @@ name = "SigmaOS-system-services"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "system-services — SysV init script catalog and status"
+description = "SysV init script catalog and status"
 
 [lib]
 name = "system_services"

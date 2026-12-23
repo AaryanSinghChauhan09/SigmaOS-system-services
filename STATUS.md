@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** system-services — SysV init script catalog and status
+- **Description:** SysV init script catalog and status
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-system-services` · Version `0.1.0` · Kind `system_core` · Category `System Services`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

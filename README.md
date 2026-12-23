@@ -1,6 +1,6 @@
 # SigmaOS-system-services
 
-- **Description:** system-services — SysV init script catalog and status
+- **Description:** SysV init script catalog and status
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~466 non-empty LOC
 - **Tests:** `tests/` present
